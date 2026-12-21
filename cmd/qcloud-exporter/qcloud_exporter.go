@@ -50,16 +50,12 @@ func newHandler(cred common.CredentialIface, c *config.TencentConfig,
 		MaxRequestsInFlight: maxRequests,
 		Registry:            exporterMetricsRegistry,
 	}
-	if c.CacheInterval <= 0 {
-		handler = promhttp.HandlerFor(gatherers, opts)
-	} else {
-		handler = promhttp.HandlerForTransactional(
-			cachedtransactiongather.NewCachedTransactionGather(
-				prometheus.ToTransactionalGatherer(gatherers),
-				time.Duration(c.CacheInterval)*time.Second, logger,
-			), opts,
-		)
-	}
+	handler = promhttp.HandlerForTransactional(
+		cachedtransactiongather.NewCachedTransactionGather(
+			prometheus.ToTransactionalGatherer(gatherers),
+			time.Duration(c.CacheInterval)*time.Second, logger,
+		), opts,
+	)
 
 	if includeExporterMetrics {
 		handler = promhttp.InstrumentMetricHandler(

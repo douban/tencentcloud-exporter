@@ -1,196 +1,205 @@
 package cachedtransactiongather
 
 import (
+	"errors"
 	"fmt"
-	"github.com/prometheus/client_golang/prometheus"
-	io_prometheus_client "github.com/prometheus/client_model/go"
-	"github.com/prometheus/common/promlog"
-	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
+	io_prometheus_client "github.com/prometheus/client_model/go"
 )
 
-type mockGatherer struct {
-	sleepUntil time.Duration
+type transactionalGathererFunc func() ([]*io_prometheus_client.MetricFamily, func(), error)
+
+func (f transactionalGathererFunc) Gather() ([]*io_prometheus_client.MetricFamily, func(), error) {
+	return f()
 }
 
-func (m mockGatherer) Gather() ([]*io_prometheus_client.MetricFamily, error) {
-	fmt.Println("start gather: " + m.sleepUntil.String())
-	time.Sleep(m.sleepUntil)
-	fmt.Println("end gather: " + m.sleepUntil.String())
-	return []*io_prometheus_client.MetricFamily{}, nil
+type gatherResult struct {
+	metrics []*io_prometheus_client.MetricFamily
+	err     error
 }
 
-func newMockGatherer(duration time.Duration) prometheus.Gatherer {
-	return &mockGatherer{
-		sleepUntil: duration,
+func gatherAsync(gatherer prometheus.TransactionalGatherer) <-chan gatherResult {
+	result := make(chan gatherResult, 1)
+	go func() {
+		metrics, done, err := gatherer.Gather()
+		done()
+		result <- gatherResult{metrics: metrics, err: err}
+	}()
+	return result
+}
+
+func waitGatherResult(t *testing.T, result <-chan gatherResult) gatherResult {
+	t.Helper()
+	select {
+	case r := <-result:
+		return r
+	case <-time.After(time.Second):
+		t.Fatal("gather did not return within one second")
+		return gatherResult{}
 	}
 }
 
-type multiTRegistry struct {
-	tGatherers []prometheus.TransactionalGatherer
+func metricFamily(name string) []*io_prometheus_client.MetricFamily {
+	return []*io_prometheus_client.MetricFamily{{Name: &name}}
 }
 
-func newMultiConcurrencyRegistry(tGatherers ...prometheus.TransactionalGatherer) *multiTRegistry {
-	return &multiTRegistry{
-		tGatherers: tGatherers,
+func assertMetricName(t *testing.T, result gatherResult, name string) {
+	t.Helper()
+	if result.err != nil {
+		t.Fatalf("gather failed: %v", result.err)
+	}
+	if len(result.metrics) != 1 || *result.metrics[0].Name != name {
+		t.Fatalf("expected metric %q, got %v", name, result.metrics)
 	}
 }
 
-// Gather implements TransactionalGatherer interface.
-func (r *multiTRegistry) Gather() (mfs []*io_prometheus_client.MetricFamily, done func(), err error) {
-	dFns := make([]func(), 0, len(r.tGatherers))
-	wait := sync.WaitGroup{}
-	wait.Add(len(r.tGatherers))
-	for i := range r.tGatherers {
-		go func(i int) {
-			_, _, _ = r.tGatherers[i].Gather()
-			wait.Done()
-		}(i)
-	}
-	wait.Wait()
-
-	sort.Slice(mfs, func(i, j int) bool {
-		return *mfs[i].Name < *mfs[j].Name
-	})
-	return mfs, func() {
-		for _, d := range dFns {
-			d()
+func TestConcurrentGatherOnlyCollectsOnce(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	var calls int32
+	gatherer := NewCachedTransactionGather(transactionalGathererFunc(func() ([]*io_prometheus_client.MetricFamily, func(), error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			close(started)
 		}
-	}, nil
+		<-release
+		return metricFamily("shared"), func() {}, nil
+	}), 0, log.NewNopLogger())
+
+	first := gatherAsync(gatherer)
+	<-started
+
+	const concurrentScrapes = 20
+	results := make(chan gatherResult, concurrentScrapes)
+	var ready sync.WaitGroup
+	ready.Add(concurrentScrapes)
+	begin := make(chan struct{})
+	for i := 0; i < concurrentScrapes; i++ {
+		go func() {
+			ready.Done()
+			<-begin
+			metrics, done, err := gatherer.Gather()
+			done()
+			results <- gatherResult{metrics: metrics, err: err}
+		}()
+	}
+	ready.Wait()
+	close(begin)
+	time.Sleep(20 * time.Millisecond)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected one in-flight collection, got %d", got)
+	}
+	releaseOnce.Do(func() { close(release) })
+
+	assertMetricName(t, waitGatherResult(t, first), "shared")
+	for i := 0; i < concurrentScrapes; i++ {
+		assertMetricName(t, waitGatherResult(t, results), "shared")
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected concurrent scrapes to share one collection, got %d", got)
+	}
 }
 
-func TestCache(t *testing.T) {
-	promlogConfig := &promlog.Config{}
-	cacheInterval := 60 * time.Second
-	logger := promlog.New(promlogConfig)
+func TestWithoutCacheNextGatherCollectsFreshData(t *testing.T) {
+	var calls int32
+	gatherer := NewCachedTransactionGather(transactionalGathererFunc(func() ([]*io_prometheus_client.MetricFamily, func(), error) {
+		call := atomic.AddInt32(&calls, 1)
+		return metricFamily(fmt.Sprintf("generation_%d", call)), func() {}, nil
+	}), 0, log.NewNopLogger())
 
-	t.Run("gather with multiple calls should not error", func(t *testing.T) {
-		gather := NewCachedTransactionGather(
-			newMultiConcurrencyRegistry(
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*40)),
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*23)),
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*7)),
-			),
-			cacheInterval, logger,
-		)
-		wait := sync.WaitGroup{}
-		wait.Add(10)
-		for range [10]int{} {
-			go func() {
-				begin := time.Now()
-				mfs, done, err := gather.Gather()
-				defer done()
-				if err != nil {
-					logger.Log("err", err)
-					t.Errorf("gather error: %v", err)
-				}
-				logger.Log("mfs", mfs, "done", "err", err)
-				if time.Since(begin) > cacheInterval {
-					t.Errorf("gather cost more than cacheInterval %v", time.Since(begin).String())
-				}
-				wait.Done()
-			}()
+	assertMetricName(t, waitGatherResult(t, gatherAsync(gatherer)), "generation_1")
+	assertMetricName(t, waitGatherResult(t, gatherAsync(gatherer)), "generation_2")
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("expected every sequential scrape to collect fresh data, got %d calls", got)
+	}
+	cached := gatherer.(*cachedTransactionGather)
+	cached.lock.RLock()
+	defer cached.lock.RUnlock()
+	if cached.hasCache || cached.cache != nil {
+		t.Fatal("cache disabled mode should not retain the previous collection")
+	}
+}
+
+func TestExpiredCacheRefreshIsShared(t *testing.T) {
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(releaseRefresh) })
+
+	var calls int32
+	gatherer := NewCachedTransactionGather(transactionalGathererFunc(func() ([]*io_prometheus_client.MetricFamily, func(), error) {
+		call := atomic.AddInt32(&calls, 1)
+		if call == 2 {
+			close(refreshStarted)
+			<-releaseRefresh
 		}
-		wait.Wait()
-	})
+		return metricFamily(fmt.Sprintf("generation_%d", call)), func() {}, nil
+	}), time.Nanosecond, log.NewNopLogger())
 
-	t.Run("gather success", func(t *testing.T) {
-		gather := NewCachedTransactionGather(
-			newMultiConcurrencyRegistry(
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*40)),
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*23)),
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*7)),
-			),
-			cacheInterval, logger,
-		)
-		wait := sync.WaitGroup{}
-		wait.Add(3)
-		go func() {
-			mfs, done, err := gather.Gather()
-			defer done()
-			if err != nil {
-				logger.Log("err", err)
-				t.Errorf("gather error: %v", err)
-			}
-			logger.Log("mfs", mfs, "done", "err", err)
-			wait.Done()
-		}()
-		go func() {
-			mfs, done, err := gather.Gather()
-			defer done()
-			if err != nil {
-				logger.Log("err", err)
-				t.Errorf("gather error: %v", err)
-			}
-			logger.Log("mfs", mfs, "done", "err", err)
-			wait.Done()
-		}()
-		go func() {
-			mfs, done, err := gather.Gather()
-			defer done()
-			if err != nil {
-				logger.Log("err", err)
-				t.Errorf("gather error: %v", err)
-			}
-			logger.Log("mfs", mfs, "done", "err", err)
-			wait.Done()
-		}()
-		wait.Wait()
-	})
+	assertMetricName(t, waitGatherResult(t, gatherAsync(gatherer)), "generation_1")
+	refresh := gatherAsync(gatherer)
+	<-refreshStarted
 
-	t.Run("gather with 5s step", func(t *testing.T) {
-		gather := NewCachedTransactionGather(
-			newMultiConcurrencyRegistry(
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*40)),
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*23)),
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*7)),
-			),
-			cacheInterval, logger,
-		)
-		wait := sync.WaitGroup{}
-		wait.Add(10)
-		for range [10]int{} {
-			time.Sleep(time.Second * 5)
-			go func() {
-				mfs, done, err := gather.Gather()
-				defer done()
-				if err != nil {
-					logger.Log("err", err)
-					t.Errorf("gather error: %v", err)
-				}
-				logger.Log("mfs", mfs, "done", "err", err)
-				wait.Done()
-			}()
+	const concurrentScrapes = 20
+	results := make(chan gatherResult, concurrentScrapes)
+	for i := 0; i < concurrentScrapes; i++ {
+		go func() {
+			metrics, done, err := gatherer.Gather()
+			done()
+			results <- gatherResult{metrics: metrics, err: err}
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("expected one shared refresh, got %d total collections", got)
+	}
+	releaseOnce.Do(func() { close(releaseRefresh) })
+
+	assertMetricName(t, waitGatherResult(t, refresh), "generation_2")
+	for i := 0; i < concurrentScrapes; i++ {
+		assertMetricName(t, waitGatherResult(t, results), "generation_2")
+	}
+}
+
+func TestFreshCacheIsReused(t *testing.T) {
+	var calls int32
+	gatherer := NewCachedTransactionGather(transactionalGathererFunc(func() ([]*io_prometheus_client.MetricFamily, func(), error) {
+		atomic.AddInt32(&calls, 1)
+		return metricFamily("cached"), func() {}, nil
+	}), time.Hour, log.NewNopLogger())
+
+	for i := 0; i < 10; i++ {
+		assertMetricName(t, waitGatherResult(t, gatherAsync(gatherer)), "cached")
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected fresh cache to avoid collections, got %d calls", got)
+	}
+}
+
+func TestCollectionFailureDoesNotReturnStaleData(t *testing.T) {
+	collectionErr := errors.New("collection failed")
+	var calls int32
+	gatherer := NewCachedTransactionGather(transactionalGathererFunc(func() ([]*io_prometheus_client.MetricFamily, func(), error) {
+		atomic.AddInt32(&calls, 1)
+		if atomic.LoadInt32(&calls) == 1 {
+			return metricFamily("old"), func() {}, nil
 		}
-		wait.Wait()
-	})
+		return nil, func() {}, collectionErr
+	}), time.Nanosecond, log.NewNopLogger())
 
-	t.Run("gather with 65s step", func(t *testing.T) {
-		gather := NewCachedTransactionGather(
-			newMultiConcurrencyRegistry(
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*40)),
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*23)),
-				prometheus.ToTransactionalGatherer(newMockGatherer(time.Second*7)),
-			),
-			cacheInterval, logger,
-		)
-		wait := sync.WaitGroup{}
-		wait.Add(3)
-		for range [3]int{} {
-			time.Sleep(time.Second * 65)
-			go func() {
-				mfs, done, err := gather.Gather()
-				defer done()
-				if err != nil {
-					logger.Log("err", err)
-					t.Errorf("gather error: %v", err)
-				}
-				logger.Log("mfs", mfs, "done", "err", err)
-				wait.Done()
-			}()
-		}
-		wait.Wait()
-	})
+	assertMetricName(t, waitGatherResult(t, gatherAsync(gatherer)), "old")
+	result := waitGatherResult(t, gatherAsync(gatherer))
+	if result.err != collectionErr {
+		t.Fatalf("expected collection error, got %v", result.err)
+	}
+	if result.metrics != nil {
+		t.Fatalf("failed collection returned stale metrics: %v", result.metrics)
+	}
 }
